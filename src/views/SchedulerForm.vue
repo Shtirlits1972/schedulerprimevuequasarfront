@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { QBanner, QBtn, QBtnToggle, QCard, QCardSection, QDialog, QInput, QSelect, QSeparator, QSpace } from 'quasar'
 import { QCalendarDay, QCalendarMonth, QCalendarScheduler } from '@quasar/quasar-ui-qcalendar'
 import { getApiBaseUrl } from '../config/api'
@@ -42,6 +42,16 @@ const eventFormMode = ref('create')
 const savingEvent = ref(false)
 const eventFormErrorMessage = ref('')
 const eventForm = ref(createEmptyEventForm())
+const isDraggingEvent = ref(false)
+const dragSourceEvent = ref(null)
+const eventUpdating = ref(false)
+const isResizingEvent = ref(false)
+const resizeSourceEvent = ref(null)
+const resizeHandle = ref('bottom')
+const resizeContainerRect = ref(null)
+const resizePreview = ref(null)
+const resizeStartMinutesInitial = ref(0)
+const resizeEndMinutesInitial = ref(0)
 
 const WEEKDAYS_MONDAY = [1, 2, 3, 4, 5, 6, 0]
 const MIN_RESOURCE_HEIGHT = 70
@@ -68,6 +78,7 @@ const RU_MONTHS_GENITIVE = [
 ]
 
 let fetchSequence = 0
+let lastDragDropAt = 0
 
 function toIsoDate(date) {
   const year = date.getFullYear()
@@ -221,6 +232,412 @@ function createEmptyEventForm() {
     description: '',
     status: 'Свободен',
   }
+}
+
+function shouldIgnoreSlotClick() {
+  return isDraggingEvent.value || isResizingEvent.value || Date.now() - lastDragDropAt < 250
+}
+
+function onSlotDragOver(event) {
+  event?.preventDefault?.()
+  if (event?.dataTransfer) {
+    event.dataTransfer.dropEffect = 'move'
+  }
+}
+
+function onEventDragStart(event, domEvent) {
+  if (isResizingEvent.value) {
+    domEvent?.preventDefault?.()
+    return
+  }
+  dragSourceEvent.value = event
+  isDraggingEvent.value = true
+  lastDragDropAt = 0
+
+  if (domEvent?.dataTransfer) {
+    domEvent.dataTransfer.effectAllowed = 'move'
+    domEvent.dataTransfer.setData('text/plain', String(event?.id ?? ''))
+  }
+}
+
+function onEventDragEnd() {
+  dragSourceEvent.value = null
+  isDraggingEvent.value = false
+}
+
+function getPreciseMinutesFromMouse(mouseEvent, rect) {
+  const baseStartMinutes = DAY_VIEW_INTERVAL_START * DAY_VIEW_INTERVAL_MINUTES
+  const rangeMinutes = DAY_VIEW_INTERVAL_COUNT * DAY_VIEW_INTERVAL_MINUTES
+  const clientY = Number(mouseEvent?.clientY)
+
+  if (!rect || rect.height <= 0 || !Number.isFinite(clientY)) {
+    return baseStartMinutes
+  }
+
+  const offsetY = clientY - rect.top
+  const ratio = Math.min(1, Math.max(0, offsetY / rect.height))
+  const minutesFromStart = ratio * rangeMinutes
+  return Math.round(baseStartMinutes + minutesFromStart)
+}
+
+function getSnappedMinutesFromMouse(mouseEvent) {
+  const rect = mouseEvent?.currentTarget?.getBoundingClientRect?.()
+  const baseStartMinutes = DAY_VIEW_INTERVAL_START * DAY_VIEW_INTERVAL_MINUTES
+  const rangeMinutes = DAY_VIEW_INTERVAL_COUNT * DAY_VIEW_INTERVAL_MINUTES
+
+  let snappedMinutes = baseStartMinutes
+  if (rect && rect.height > 0 && Number.isFinite(mouseEvent?.clientY)) {
+    const offsetY = mouseEvent.clientY - rect.top
+    const ratio = Math.min(1, Math.max(0, offsetY / rect.height))
+    const minutesFromStart = ratio * rangeMinutes
+    const snapped = Math.floor(minutesFromStart / DAY_VIEW_INTERVAL_MINUTES) * DAY_VIEW_INTERVAL_MINUTES
+    snappedMinutes = baseStartMinutes + snapped
+  }
+
+  return snappedMinutes
+}
+
+function clampMinutes(value, minMinutes, maxMinutes) {
+  return Math.min(maxMinutes, Math.max(minMinutes, Math.round(Number(value) || 0)))
+}
+
+function resolveMasterName(masterId, fallback) {
+  const id = Number(masterId)
+  if (!Number.isFinite(id) || id <= 0) {
+    return String(fallback?.masterName ?? '').trim()
+  }
+
+  const user = users.value.find((entry) => Number(entry?.id) === id)
+  const usersName = String(user?.usersName ?? '').trim()
+  if (usersName) {
+    return usersName
+  }
+
+  const resource = resources.value.find((entry) => Number(entry?.id) === id)
+  const label = String(resource?.label ?? '').trim()
+  if (label && label !== `#${id}`) {
+    return label
+  }
+
+  return String(fallback?.masterName ?? '').trim()
+}
+
+function buildIsoDateTime(date, time) {
+  const datePart = typeof date === 'string' ? date.trim() : ''
+  const timePart = typeof time === 'string' ? time.trim() : ''
+  if (!datePart || !timePart) {
+    return ''
+  }
+  return ensureIsoSeconds(`${datePart}T${timePart}`)
+}
+
+async function updateEventViaDrag({ targetDate, targetMasterId = null, targetStartMinutes = null } = {}) {
+  if (eventUpdating.value) {
+    return
+  }
+
+  const source = dragSourceEvent.value
+  if (!source || typeof source !== 'object') {
+    return
+  }
+
+  const eventId = Number(source.id)
+  if (!Number.isFinite(eventId) || eventId <= 0) {
+    return
+  }
+  if (!token.value) {
+    errorMessage.value = 'Нет токена авторизации. Выполните вход заново.'
+    return
+  }
+
+  const nextDate =
+    typeof targetDate === 'string' && targetDate.trim()
+      ? targetDate.trim()
+      : source.startDate
+
+  const masterIdCandidate =
+    targetMasterId === null || targetMasterId === undefined ? NaN : Number(targetMasterId)
+  const nextMasterId = Number.isFinite(masterIdCandidate) && masterIdCandidate > 0
+    ? masterIdCandidate
+    : Number(source.masterId)
+  if (!Number.isFinite(nextMasterId) || nextMasterId <= 0) {
+    return
+  }
+
+  const durationMinutes = Number(source.durationMinutes) || 15
+  const startMinutesCandidate =
+    targetStartMinutes === null || targetStartMinutes === undefined ? NaN : Number(targetStartMinutes)
+  const normalizedStartMinutes = Number.isFinite(startMinutesCandidate)
+    ? Math.max(0, Math.round(startMinutesCandidate))
+    : null
+  const startTime = normalizedStartMinutes === null ? source.startTime : minutesToTime(normalizedStartMinutes)
+  const endTime =
+    normalizedStartMinutes === null
+      ? source.endTime
+      : minutesToTime(normalizedStartMinutes + Math.max(1, durationMinutes))
+
+  const nextStartIso = buildIsoDateTime(nextDate, startTime)
+  const nextEndIso = buildIsoDateTime(nextDate, endTime)
+  if (!nextStartIso || !nextEndIso) {
+    return
+  }
+
+  const sameMaster = Number(source.masterId) === nextMasterId
+  const sameStart = ensureIsoSeconds(source.startIso) === nextStartIso
+  const sameEnd = ensureIsoSeconds(source.endIso) === nextEndIso
+  if (sameMaster && sameStart && sameEnd) {
+    return
+  }
+
+  const masterName = sameMaster ? String(source.masterName ?? '') : resolveMasterName(nextMasterId, source)
+
+  eventUpdating.value = true
+  errorMessage.value = ''
+
+  try {
+    const headers = new Headers({
+      Accept: '*/*',
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token.value}`,
+    })
+
+    const body = {
+      id: eventId,
+      masterId: nextMasterId,
+      masterName,
+      locationId: Number(source.locationId) || null,
+      nameLocation: String(source.nameLocation ?? ''),
+      start_event: nextStartIso,
+      finish_event: nextEndIso,
+      subject: String(source.subject ?? ''),
+      description: String(source.description ?? ''),
+      status: String(source.status ?? ''),
+      color: normalizeEventColor(source.color),
+    }
+
+    const response = await fetch(SCHEDULE_EVENTS_API_URL, {
+      method: 'PUT',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify(body),
+    })
+
+    const text = await response.text()
+    if (!response.ok) {
+      throw new Error(text || response.statusText || 'Не удалось обновить событие')
+    }
+
+    await loadMonthEvents(calendarDate.value, { force: true })
+  } catch (error) {
+    errorMessage.value =
+      error instanceof Error ? error.message : 'Не удалось обновить событие'
+  } finally {
+    eventUpdating.value = false
+  }
+}
+
+async function updateEventViaResize(event, startMinutes, endMinutes) {
+  if (eventUpdating.value) {
+    return
+  }
+  if (!event || typeof event !== 'object') {
+    return
+  }
+
+  const eventId = Number(event.id)
+  if (!Number.isFinite(eventId) || eventId <= 0) {
+    return
+  }
+  if (!token.value) {
+    errorMessage.value = 'Нет токена авторизации. Выполните вход заново.'
+    return
+  }
+
+  const baseStartMinutes = DAY_VIEW_INTERVAL_START * DAY_VIEW_INTERVAL_MINUTES
+  const endLimitMinutes = (DAY_VIEW_INTERVAL_START + DAY_VIEW_INTERVAL_COUNT) * DAY_VIEW_INTERVAL_MINUTES
+  const nextStartMinutes = clampMinutes(startMinutes, baseStartMinutes, endLimitMinutes - 1)
+  const nextEndMinutes = clampMinutes(endMinutes, nextStartMinutes + 1, endLimitMinutes)
+
+  const date = typeof event.startDate === 'string' && event.startDate.trim() ? event.startDate : calendarDate.value
+  const startIso = ensureIsoSeconds(`${date}T${minutesToTime(nextStartMinutes)}`)
+  const endIso = ensureIsoSeconds(`${date}T${minutesToTime(nextEndMinutes)}`)
+
+  const sameStart = ensureIsoSeconds(event.startIso) === startIso
+  const sameEnd = ensureIsoSeconds(event.endIso) === endIso
+  if (sameStart && sameEnd) {
+    return
+  }
+
+  eventUpdating.value = true
+  errorMessage.value = ''
+
+  try {
+    const headers = new Headers({
+      Accept: '*/*',
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token.value}`,
+    })
+
+    const body = {
+      id: eventId,
+      masterId: Number(event.masterId),
+      masterName: String(event.masterName ?? ''),
+      locationId: Number(event.locationId) || null,
+      nameLocation: String(event.nameLocation ?? ''),
+      start_event: startIso,
+      finish_event: endIso,
+      subject: String(event.subject ?? ''),
+      description: String(event.description ?? ''),
+      status: String(event.status ?? ''),
+      color: normalizeEventColor(event.color),
+    }
+
+    const response = await fetch(SCHEDULE_EVENTS_API_URL, {
+      method: 'PUT',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify(body),
+    })
+
+    const text = await response.text()
+    if (!response.ok) {
+      throw new Error(text || response.statusText || 'Не удалось обновить событие')
+    }
+
+    await loadMonthEvents(calendarDate.value, { force: true })
+  } catch (error) {
+    errorMessage.value =
+      error instanceof Error ? error.message : 'Не удалось обновить событие'
+  } finally {
+    eventUpdating.value = false
+  }
+}
+
+function onDayEventResizeStart(event, handle, mouseEvent) {
+  if (eventUpdating.value || savingEvent.value || deleting.value || loading.value) {
+    return
+  }
+  if (mouseEvent?.button !== 0) {
+    return
+  }
+
+  const container = mouseEvent?.currentTarget?.closest?.('.scheduler-day-layer')
+  if (!container) {
+    return
+  }
+
+  const rect = container.getBoundingClientRect()
+  if (!rect || rect.height <= 0) {
+    return
+  }
+
+  const baseStartMinutes = DAY_VIEW_INTERVAL_START * DAY_VIEW_INTERVAL_MINUTES
+  const endLimitMinutes = (DAY_VIEW_INTERVAL_START + DAY_VIEW_INTERVAL_COUNT) * DAY_VIEW_INTERVAL_MINUTES
+  const startMinutesRaw = Number(event?.viewStartMinutes ?? event?.startMinutes)
+  const endMinutesRaw = Number(event?.viewEndMinutes ?? event?.endMinutes)
+  if (!Number.isFinite(startMinutesRaw) || !Number.isFinite(endMinutesRaw)) {
+    return
+  }
+
+  const eventId = Number(event?.id)
+  if (!Number.isFinite(eventId) || eventId <= 0) {
+    return
+  }
+
+  const startMinutes = clampMinutes(startMinutesRaw, baseStartMinutes, endLimitMinutes - 1)
+  const endMinutes = clampMinutes(endMinutesRaw, startMinutes + 1, endLimitMinutes)
+
+  isResizingEvent.value = true
+  resizeSourceEvent.value = event
+  resizeHandle.value = handle === 'top' ? 'top' : 'bottom'
+  resizeContainerRect.value = rect
+  resizeStartMinutesInitial.value = startMinutes
+  resizeEndMinutesInitial.value = endMinutes
+  resizePreview.value = {
+    eventId,
+    startMinutes,
+    endMinutes,
+  }
+
+  window.addEventListener('mousemove', onDayEventResizeMove)
+  window.addEventListener('mouseup', onDayEventResizeEnd)
+  window.addEventListener('blur', onDayEventResizeEnd)
+}
+
+function onDayEventResizeMove(mouseEvent) {
+  if (!isResizingEvent.value || !resizeSourceEvent.value || !resizeContainerRect.value || !resizePreview.value) {
+    return
+  }
+
+  const baseStartMinutes = DAY_VIEW_INTERVAL_START * DAY_VIEW_INTERVAL_MINUTES
+  const endLimitMinutes = (DAY_VIEW_INTERVAL_START + DAY_VIEW_INTERVAL_COUNT) * DAY_VIEW_INTERVAL_MINUTES
+  const minutes = getPreciseMinutesFromMouse(mouseEvent, resizeContainerRect.value)
+
+  if (resizeHandle.value === 'top') {
+    const nextStart = clampMinutes(minutes, baseStartMinutes, resizeEndMinutesInitial.value - 1)
+    resizePreview.value.startMinutes = nextStart
+    return
+  }
+
+  const nextEnd = clampMinutes(minutes, resizeStartMinutesInitial.value + 1, endLimitMinutes)
+  resizePreview.value.endMinutes = nextEnd
+}
+
+function onDayEventResizeEnd() {
+  if (!isResizingEvent.value) {
+    return
+  }
+
+  window.removeEventListener('mousemove', onDayEventResizeMove)
+  window.removeEventListener('mouseup', onDayEventResizeEnd)
+  window.removeEventListener('blur', onDayEventResizeEnd)
+
+  const event = resizeSourceEvent.value
+  const preview = resizePreview.value
+  const initialStart = resizeStartMinutesInitial.value
+  const initialEnd = resizeEndMinutesInitial.value
+
+  isResizingEvent.value = false
+  resizeSourceEvent.value = null
+  resizeContainerRect.value = null
+  resizePreview.value = null
+
+  lastDragDropAt = Date.now()
+
+  if (!event || !preview) {
+    return
+  }
+
+  const changed =
+    Math.round(Number(preview.startMinutes)) !== Math.round(Number(initialStart)) ||
+    Math.round(Number(preview.endMinutes)) !== Math.round(Number(initialEnd))
+  if (!changed) {
+    return
+  }
+
+  void updateEventViaResize(event, preview.startMinutes, preview.endMinutes)
+}
+
+async function onEventDropOnMonth(date, domEvent) {
+  domEvent?.preventDefault?.()
+  domEvent?.stopPropagation?.()
+  lastDragDropAt = Date.now()
+  await updateEventViaDrag({ targetDate: date })
+}
+
+async function onEventDropOnSchedulerCell(masterId, date, domEvent) {
+  domEvent?.preventDefault?.()
+  domEvent?.stopPropagation?.()
+  lastDragDropAt = Date.now()
+  await updateEventViaDrag({ targetDate: date, targetMasterId: masterId })
+}
+
+async function onEventDropOnDay(domEvent) {
+  domEvent?.preventDefault?.()
+  domEvent?.stopPropagation?.()
+  lastDragDropAt = Date.now()
+  const snappedMinutes = getSnappedMinutesFromMouse(domEvent)
+  await updateEventViaDrag({ targetDate: calendarDate.value, targetStartMinutes: snappedMinutes })
 }
 
 function normalizeHexColor(value) {
@@ -474,15 +891,6 @@ const resources = computed(() => {
 
 const calendarResources = computed(() => resources.value)
 
-const dayColumns = computed(() => {
-  if (resources.value.length > 0) {
-    return resources.value
-  }
-  return [{ id: null, label: 'Мастера' }]
-})
-
-const dayColumnCount = computed(() => Math.max(1, dayColumns.value.length))
-
 const dayTitle = computed(() => formatRussianDateTitle(calendarDate.value))
 
 const eventsByDate = computed(() => {
@@ -612,42 +1020,22 @@ function layoutDayEvents(events) {
   return positioned
 }
 
-const dayEventsByMaster = computed(() => {
-  const map = new Map()
-  const date = calendarDate.value
+const dayEventsSingleColumn = computed(() =>
+  layoutDayEvents(getEventsForDate(calendarDate.value)),
+)
 
-  for (const column of dayColumns.value) {
-    const masterId = column?.id
-    if (masterId === null || masterId === undefined) {
-      continue
-    }
-    const events = eventsByResourceAndDate.value.get(masterId)?.get(date) ?? []
-    map.set(masterId, layoutDayEvents(events))
-  }
-
-  return map
-})
-
-function getDayColumn(columnIndex) {
-  const index = Number(columnIndex)
-  if (!Number.isFinite(index)) {
-    return dayColumns.value[0] ?? null
-  }
-  return dayColumns.value[index] ?? null
-}
-
-function getDayEventsForColumn(columnIndex) {
-  const column = getDayColumn(columnIndex)
-  const masterId = column?.id
-  if (masterId === null || masterId === undefined) {
-    return []
-  }
-  return dayEventsByMaster.value.get(masterId) ?? []
+function getDayEventsForColumn() {
+  return dayEventsSingleColumn.value
 }
 
 function dayEventStyle(event, scope) {
-  const top = scope?.timeStartPos?.(event.viewStartTime) ?? 0
-  const height = scope?.timeDurationHeight?.(event.viewDurationMinutes) ?? 0
+  const preview = resizePreview.value && Number(resizePreview.value?.eventId) === Number(event?.id) ? resizePreview.value : null
+  const startTime = preview ? minutesToTime(preview.startMinutes) : event.viewStartTime
+  const durationMinutes = preview
+    ? Math.max(1, Number(preview.endMinutes) - Number(preview.startMinutes))
+    : event.viewDurationMinutes
+  const top = scope?.timeStartPos?.(startTime) ?? 0
+  const height = scope?.timeDurationHeight?.(durationMinutes) ?? 0
 
   const laneCount = Number(event.laneCount) || 1
   const lane = Number(event.lane) || 0
@@ -763,30 +1151,26 @@ function openCreateEventForm({ date, masterId = null, startMinutes = null } = {}
 }
 
 function openCreateEventFromMonth(date) {
+  if (shouldIgnoreSlotClick()) {
+    return
+  }
   openCreateEventForm({ date })
 }
 
 function openCreateEventFromSchedulerCell(masterId, date) {
+  if (shouldIgnoreSlotClick()) {
+    return
+  }
   openCreateEventForm({ date, masterId })
 }
 
-function openCreateEventFromDay(scope, mouseEvent) {
-  const rect = mouseEvent?.currentTarget?.getBoundingClientRect?.()
-  const baseStartMinutes = DAY_VIEW_INTERVAL_START * DAY_VIEW_INTERVAL_MINUTES
-  const rangeMinutes = DAY_VIEW_INTERVAL_COUNT * DAY_VIEW_INTERVAL_MINUTES
-
-  let snappedMinutes = baseStartMinutes
-  if (rect && rect.height > 0 && Number.isFinite(mouseEvent?.clientY)) {
-    const offsetY = mouseEvent.clientY - rect.top
-    const ratio = Math.min(1, Math.max(0, offsetY / rect.height))
-    const minutesFromStart = ratio * rangeMinutes
-    const snapped = Math.floor(minutesFromStart / DAY_VIEW_INTERVAL_MINUTES) * DAY_VIEW_INTERVAL_MINUTES
-    snappedMinutes = baseStartMinutes + snapped
+function openCreateEventFromDay(mouseEvent) {
+  if (shouldIgnoreSlotClick()) {
+    return
   }
 
-  const column = getDayColumn(scope?.columnIndex)
-  const masterId = column?.id ?? null
-  openCreateEventForm({ date: calendarDate.value, masterId, startMinutes: snappedMinutes })
+  const snappedMinutes = getSnappedMinutesFromMouse(mouseEvent)
+  openCreateEventForm({ date: calendarDate.value, startMinutes: snappedMinutes })
 }
 
 async function saveEventForm() {
@@ -950,6 +1334,12 @@ onMounted(() => {
   void loadLocations()
   void loadUsers()
 })
+
+onBeforeUnmount(() => {
+  window.removeEventListener('mousemove', onDayEventResizeMove)
+  window.removeEventListener('mouseup', onDayEventResizeEnd)
+  window.removeEventListener('blur', onDayEventResizeEnd)
+})
 </script>
 
 <template>
@@ -1019,13 +1409,21 @@ onMounted(() => {
         :day-min-height="110"
       >
         <template #day="{ scope }">
-          <div class="scheduler-month-cell" @click="openCreateEventFromMonth(scope.timestamp.date)">
+          <div
+            class="scheduler-month-cell"
+            @click="openCreateEventFromMonth(scope.timestamp.date)"
+            @dragover="onSlotDragOver"
+            @drop="onEventDropOnMonth(scope.timestamp.date, $event)"
+          >
             <div
               v-for="event in getEventsForDate(scope.timestamp.date).slice(0, 3)"
               :key="event.id"
               class="scheduler-event scheduler-event--compact"
               :style="{ backgroundColor: event.color, color: event.textColor }"
               @click.stop="openEvent(event)"
+              draggable="true"
+              @dragstart="onEventDragStart(event, $event)"
+              @dragend="onEventDragEnd"
             >
               <div class="scheduler-event__title">
                 {{ event.subject || '(без темы)' }}
@@ -1062,23 +1460,52 @@ onMounted(() => {
           :interval-minutes="DAY_VIEW_INTERVAL_MINUTES"
           :interval-start="DAY_VIEW_INTERVAL_START"
           :interval-count="DAY_VIEW_INTERVAL_COUNT"
-          :column-count="dayColumnCount"
+          :column-count="1"
           :cell-width="calendarCellWidth"
         >
           <template #day-body="{ scope }">
-            <div class="scheduler-day-layer" @click="openCreateEventFromDay(scope, $event)">
+            <div
+              class="scheduler-day-layer"
+              @click="openCreateEventFromDay($event)"
+              @dragover="onSlotDragOver"
+              @drop="onEventDropOnDay($event)"
+            >
               <div
-                v-for="event in getDayEventsForColumn(scope.columnIndex)"
+                v-for="event in getDayEventsForColumn()"
                 :key="event.id"
                 class="scheduler-event scheduler-day-event"
+                :class="{
+                  'scheduler-day-event--resizing':
+                    resizePreview && Number(resizePreview.eventId) === Number(event.id),
+                }"
                 :style="dayEventStyle(event, scope)"
                 @click.stop="openEvent(event)"
+                draggable="true"
+                @dragstart="onEventDragStart(event, $event)"
+                @dragend="onEventDragEnd"
               >
+                <div
+                  class="scheduler-day-event__resize scheduler-day-event__resize--top"
+                  @mousedown.stop.prevent="onDayEventResizeStart(event, 'top', $event)"
+                  @click.stop
+                ></div>
+                <div
+                  class="scheduler-day-event__resize scheduler-day-event__resize--bottom"
+                  @mousedown.stop.prevent="onDayEventResizeStart(event, 'bottom', $event)"
+                  @click.stop
+                ></div>
                 <div class="scheduler-event__title">
                   {{ event.subject || '(без темы)' }}
                 </div>
                 <div class="scheduler-event__meta">
-                  {{ event.startTime }}–{{ event.endTime }}
+                  <template
+                    v-if="resizePreview && Number(resizePreview.eventId) === Number(event.id)"
+                  >
+                    {{ minutesToTime(resizePreview.startMinutes) }}–{{
+                      minutesToTime(resizePreview.endMinutes)
+                    }}
+                  </template>
+                  <template v-else>{{ event.startTime }}–{{ event.endTime }}</template>
                   <span v-if="event.masterName"> • {{ event.masterName }}</span>
                   <span v-if="event.nameLocation"> • {{ event.nameLocation }}</span>
                 </div>
@@ -1103,13 +1530,21 @@ onMounted(() => {
         :resource-min-height="MIN_RESOURCE_HEIGHT"
       >
         <template #day="{ scope }">
-          <div class="scheduler-cell" @click="openCreateEventFromSchedulerCell(scope.resource.id, scope.timestamp.date)">
+          <div
+            class="scheduler-cell"
+            @click="openCreateEventFromSchedulerCell(scope.resource.id, scope.timestamp.date)"
+            @dragover="onSlotDragOver"
+            @drop="onEventDropOnSchedulerCell(scope.resource.id, scope.timestamp.date, $event)"
+          >
             <div
               v-for="event in getEventsForCell(scope.resource.id, scope.timestamp.date)"
               :key="event.id"
               class="scheduler-event"
               :style="{ backgroundColor: event.color, color: event.textColor }"
               @click.stop="openEvent(event)"
+              draggable="true"
+              @dragstart="onEventDragStart(event, $event)"
+              @dragend="onEventDragEnd"
             >
               <div class="scheduler-event__title">
                 {{ event.subject || '(без темы)' }}
@@ -1381,6 +1816,43 @@ onMounted(() => {
 .scheduler-day-event {
   position: absolute;
   pointer-events: auto;
+  user-select: none;
+}
+
+.scheduler-day-event__resize {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 10px;
+  cursor: ns-resize;
+  z-index: 4;
+}
+
+.scheduler-day-event__resize--top {
+  top: -2px;
+}
+
+.scheduler-day-event__resize--bottom {
+  bottom: -2px;
+}
+
+.scheduler-day-event__resize::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 34px;
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.65);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.scheduler-day-event:hover .scheduler-day-event__resize::after,
+.scheduler-day-event--resizing .scheduler-day-event__resize::after {
+  opacity: 1;
 }
 
 .scheduler-cell {
